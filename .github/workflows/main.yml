@@ -13,7 +13,6 @@ jobs:
       - name: Configure Windows Desktop
         shell: powershell
         run: |
-          # Dark theme
           try {
               $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
               New-Item -Path $theme -Force -ErrorAction Stop | Out-Null
@@ -25,7 +24,6 @@ jobs:
               Write-Warning "Theme settings skipped: $_"
           }
 
-          # Taskbar settings
           try {
               $explorer = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
               if (Test-Path $explorer) {
@@ -43,11 +41,11 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 1 -Force
 
-          # Tailscale-only RDP firewall rule
+          # Allow RDP through Tailscale
           netsh advfirewall firewall delete rule name="RDP-Tailscale"
           netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
 
-          Write-Host "Windows desktop configuration completed."
+          Write-Host "Windows configuration completed."
 
       - name: Create RDP User
         shell: powershell
@@ -78,12 +76,11 @@ jobs:
               throw "RDP user creation failed."
           }
 
-          Write-Host "RDP user created successfully."
-
-          # Save credentials in workflow summary
           "### RDP Login Details" >> $env:GITHUB_STEP_SUMMARY
           "Username: RDP" >> $env:GITHUB_STEP_SUMMARY
           "Password: $password" >> $env:GITHUB_STEP_SUMMARY
+
+          Write-Host "RDP user created successfully."
 
       - name: Install RDP Login Popup
         shell: powershell
@@ -130,7 +127,7 @@ jobs:
               -Settings $settings `
               -Force
 
-          Write-Host "RDP login popup configured."
+          Write-Host "RDP popup configured."
 
       - name: Install Tailscale
         shell: powershell
@@ -138,11 +135,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           $ProgressPreference = "SilentlyContinue"
 
-          # Universal Windows installer
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7.exe"
           $installerPath = "$env:TEMP\tailscale-setup.exe"
 
-          Write-Host "Downloading Tailscale installer..."
+          Write-Host "Downloading Tailscale..."
 
           Invoke-WebRequest `
               -Uri $tsUrl `
@@ -150,11 +146,11 @@ jobs:
               -TimeoutSec 180
 
           if (-not (Test-Path $installerPath)) {
-              throw "Tailscale installer download failed."
+              throw "Tailscale download failed."
           }
 
           if ((Get-Item $installerPath).Length -lt 1000000) {
-              throw "Downloaded installer appears incomplete."
+              throw "Installer download is incomplete."
           }
 
           Write-Host "Installing Tailscale..."
@@ -166,7 +162,7 @@ jobs:
               -PassThru
 
           if ($process.ExitCode -ne 0) {
-              throw "Tailscale installation failed. Exit code: $($process.ExitCode)"
+              throw "Tailscale installation failed: $($process.ExitCode)"
           }
 
           $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
@@ -176,7 +172,7 @@ jobs:
           }
 
           if (-not (Test-Path $tsExe)) {
-              throw "Tailscale executable was not found after installation."
+              throw "Tailscale executable not found."
           }
 
           "TAILSCALE_EXE=$tsExe" >> $env:GITHUB_ENV
@@ -190,36 +186,60 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
+          $tsExe = $env:TAILSCALE_EXE
+
           if ([string]::IsNullOrWhiteSpace($env:TS_AUTH_KEY)) {
-              throw "TAILSCALE_AUTH_KEY secret is missing."
+              throw "Tailscale authentication key is missing."
           }
 
-          & "$env:TAILSCALE_EXE" up "--authkey=$env:TS_AUTH_KEY" "--hostname=gh-runner-$env:GITHUB_RUN_ID"
+          if (-not (Test-Path $tsExe)) {
+              throw "Tailscale executable not found."
+          }
+
+          # Start Tailscale service
+          $service = Get-Service -Name "Tailscale" -ErrorAction Stop
+
+          if ($service.Status -ne "Running") {
+              Start-Service -Name "Tailscale"
+          }
+
+          $service = Get-Service -Name "Tailscale"
+          $service.WaitForStatus("Running", [TimeSpan]::FromSeconds(30))
+
+          Write-Host "Tailscale service is running."
+
+          # Authenticate Tailscale
+          & $tsExe up "--authkey=$env:TS_AUTH_KEY" "--hostname=gh-runner-$env:GITHUB_RUN_ID"
 
           if ($LASTEXITCODE -ne 0) {
-              throw "Tailscale connection failed."
+              throw "Tailscale authentication failed. Exit code: $LASTEXITCODE"
           }
+
+          Write-Host "Waiting for Tailscale IP..."
 
           $tsIP = $null
 
-          for ($i = 0; $i -lt 20; $i++) {
-              $tsIP = & "$env:TAILSCALE_EXE" ip -4
+          for ($i = 0; $i -lt 30; $i++) {
+              $tsIP = & $tsExe ip -4 2>$null
 
-              if ($tsIP) {
+              if ($LASTEXITCODE -eq 0 -and $tsIP -match '^100\.') {
                   break
               }
 
+              $tsIP = $null
               Start-Sleep -Seconds 5
           }
 
           if (-not $tsIP) {
-              throw "Tailscale IP was not assigned."
+              Write-Host "Tailscale status:"
+              & $tsExe status
+              throw "Tailscale did not receive a VPN IP."
           }
 
           "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-          Write-Host "Tailscale connected successfully."
-          Write-Host "Tailscale IP: $tsIP"
+          Write-Host "Tailscale connected successfully!"
+          Write-Host "VPN IP: $tsIP"
 
       - name: Verify RDP Accessibility
         shell: powershell
@@ -232,7 +252,7 @@ jobs:
               -WarningAction SilentlyContinue
 
           if (-not $testResult.TcpTestSucceeded) {
-              throw "TCP connection to RDP port 3389 failed."
+              throw "RDP connection test failed."
           }
 
           Write-Host "RDP connectivity successful!"
